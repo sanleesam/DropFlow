@@ -1,7 +1,6 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpStream};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,30 +40,21 @@ pub fn send_files_over_tcp(
     let mut files_metadata = Vec::new();
     let mut total_size_bytes: u64 = 0;
 
-    for (idx, path_str) in file_paths.iter().enumerate() {
-        let path = Path::new(path_str);
-        if !path.exists() || !path.is_file() {
-            return Err(format!("Invalid file path: {path_str}"));
-        }
-
+    let expanded = super::selection::expand_selection(&file_paths)?;
+    for (idx, (path, filename)) in expanded.iter().enumerate() {
         let metadata = std::fs::metadata(path)
-            .map_err(|e| format!("Failed to read metadata for {path_str}: {e}"))?;
-
-        let filename = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("file")
-            .to_string();
+            .map_err(|e| format!("Failed to read metadata for {}: {e}", path.display()))?;
 
         let file_size = metadata.len();
-        total_size_bytes += file_size;
+        total_size_bytes = total_size_bytes.checked_add(file_size)
+            .ok_or_else(|| "Selected files are too large".to_string())?;
 
         files_metadata.push(FileMetadata {
             file_index: idx as u32,
-            relative_path: filename,
+            relative_path: filename.clone(),
             size_bytes: file_size,
             sha256_checksum: String::new(), // Populated dynamically during streaming
-            final_path: path_str.clone(),
+            final_path: path.to_string_lossy().into_owned(),
         });
     }
 
@@ -164,7 +154,8 @@ pub fn send_files_over_tcp(
 
     // 3. Stream data for each file
     info!("[Sender] STREAMING {} files", total_files_count);
-    for (idx, path_str) in file_paths.iter().enumerate() {
+    for (idx, file_meta) in transfer_meta.files.iter().enumerate() {
+        let path_str = &file_meta.final_path;
         if cancel_flag.load(Ordering::Relaxed) {
             let _ = write_frame_header(&mut stream, FrameTag::Cancel, 0);
             let err_msg = "Transfer cancelled by user".to_string();
@@ -181,7 +172,6 @@ pub fn send_files_over_tcp(
         let mut file = File::open(path_str)
             .map_err(|e| format!("Failed to open file for reading {path_str}: {e}"))?;
 
-        let file_meta = &transfer_meta.files[idx];
 
         // 3a. Send FileHeader frame
         let file_header_payload = FileHeaderPayload {
