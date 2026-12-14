@@ -3,6 +3,7 @@ pub mod protocol;
 pub mod receiver;
 pub mod security;
 pub mod sender;
+mod transport;
 
 pub use engine::{cancel_transfer, get_receive_dir, get_receiver_port, send_files, TransferState};
 pub use receiver::TransferReceiver;

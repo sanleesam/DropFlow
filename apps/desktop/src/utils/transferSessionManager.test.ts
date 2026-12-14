@@ -135,7 +135,12 @@ export function runLifecycleTests() {
     store = applyFailureEvent(store, { sessionId: "tx-6", error: "Connection reset by peer" });
     assertTrue(store.activeTransfers["tx-6"].status === "Failed", "S6: Status set to Failed");
     assertTrue(store.activeTransfers["tx-6"].error === "Connection reset by peer", "S6: Error message preserved");
-    assertEqual(store.recentTransfers.length, 0, "S6: No recent transfer added on failure");
+    assertEqual(store.recentTransfers.length, 1, "S6: Failed transfer remains visible in history");
+    assertEqual(store.recentTransfers[0].error, "Connection reset by peer", "S6: Failure reason remains available");
+    store = applyFailureEvent(store, { sessionId: "tx-6", error: "Connection reset by peer" });
+    assertEqual(store.recentTransfers.length, 1, "S6: Duplicate failure is idempotent");
+    store = applyProgressEvent(store, { sessionId: "tx-6", percentage: 50 });
+    assertEqual(store.activeTransfers["tx-6"].status, "Failed", "S6: Late progress cannot revive a failed transfer");
   }
 
   // ── Scenario 7: cancellation ────────────────────────────────────────────────
@@ -145,6 +150,8 @@ export function runLifecycleTests() {
     store = applyFailureEvent(store, { sessionId: "tx-7", error: "Transfer cancelled by user" });
     assertTrue(store.activeTransfers["tx-7"].status === "Cancelled", "S7: Cancelled transfer sets Cancelled status");
     assertEqual(store.recentTransfers.length, 0, "S7: No history entry created for cancelled transfer");
+    store = applyFailureEvent(store, { sessionId: "tx-7", error: "Connection reset by peer" });
+    assertEqual(store.activeTransfers["tx-7"].status, "Cancelled", "S7: Socket shutdown does not turn cancellation into failure");
 
     store = dismissActiveSession(store, "tx-7");
     assertTrue(store.activeTransfers["tx-7"] === undefined, "S7: Dismiss removes session cleanly");
@@ -178,6 +185,7 @@ export function runLifecycleTests() {
       percentage: 100,
       totalFiles: 1,
     });
+    assertEqual(store.activeTransfers["tx-9"].status, "Finishing...", "S9: 100 percent waits for final confirmation");
     store = applyCompletionEvent(store, {
       sessionId: "tx-9",
       fileName: "small.png",
@@ -338,8 +346,9 @@ export function runLifecycleTests() {
     assertEqual(store.activeTransfers["tx-c1"].status, "Sending...", "S15: Session 1 remains active sending");
     assertEqual(store.activeTransfers["tx-c2"].status, "Completed", "S15: Session 2 completed");
     assertEqual(store.activeTransfers["tx-c3"].status, "Failed", "S15: Session 3 failed with timeout");
-    assertEqual(store.recentTransfers.length, 1, "S15: Only completed session added to recent transfers");
-    assertEqual(store.recentTransfers[0].id, "tx-c2", "S15: Correct session in recent transfers");
+    assertEqual(store.recentTransfers.length, 2, "S15: Completed and failed sessions remain in history");
+    assertEqual(store.recentTransfers[0].id, "tx-c3", "S15: Most recent failure is visible");
+    assertEqual(store.recentTransfers[1].id, "tx-c2", "S15: Completed session is preserved");
   }
 
   // ── Scenario 16: Human-Friendly ETA Formatting ────────────────────────────

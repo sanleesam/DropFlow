@@ -1,7 +1,7 @@
+use log::{error, info};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use log::info;
 use tauri::{AppHandle, State};
 
 use super::receiver::TransferReceiver;
@@ -48,7 +48,9 @@ pub fn respond_transfer_request(
         });
         Ok(())
     } else {
-        Err(format!("No pending transfer authorization request for session {session_id}"))
+        Err(format!(
+            "No pending transfer authorization request for session {session_id}"
+        ))
     }
 }
 
@@ -76,6 +78,7 @@ pub async fn send_files(
     }
 
     let cancel_flag_clone = Arc::clone(&cancel_flag);
+    let result_cancel = Arc::clone(&cancel_flag);
     let session_id_param = target_session_id.clone();
 
     let result = tauri::async_runtime::spawn_blocking(move || {
@@ -91,7 +94,7 @@ pub async fn send_files(
         )
     })
     .await
-    .map_err(|e| format!("Transfer task failed to join: {e}"))?;
+    .unwrap_or_else(|e| Err(format!("Transfer task failed to join: {e}")));
 
     {
         let mut cancellations = state
@@ -101,7 +104,14 @@ pub async fn send_files(
         cancellations.remove(&target_session_id);
     }
 
-    result
+    if let Err(reason) = &result {
+        error!("[Sender] TRANSFER_FAILED session={target_session_id}: {reason}");
+    }
+    if result.is_err() && result_cancel.load(Ordering::Relaxed) {
+        Err("Transfer cancelled by user".to_string())
+    } else {
+        result
+    }
 }
 
 #[tauri::command]
@@ -115,10 +125,6 @@ pub fn cancel_transfer(state: State<'_, TransferState>, session_id: String) -> R
         info!("[Engine] Cancel requested for session {session_id}");
         Ok(())
     } else {
-        // If exact session_id is not mapped, set all active cancellations to true
-        for flag in cancellations.values() {
-            flag.store(true, Ordering::Relaxed);
-        }
         Ok(())
     }
 }

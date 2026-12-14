@@ -154,9 +154,56 @@ pub fn get_session_part_file_path(target_path: &Path, session_id: &str) -> PathB
     parent.join(part_name)
 }
 
+/// Publish verified files before confirming success to the sender. Roll back
+/// only files created by this publication if any move fails.
+pub fn publish_received_files(files: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let mut published = Vec::new();
+    for (part, destination) in files {
+        let result = if destination.exists() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "destination already exists",
+            ))
+        } else {
+            fs::rename(part, destination)
+        };
+        if let Err(error) = result {
+            for path in published {
+                let _ = fs::remove_file(path);
+            }
+            return Err(format!(
+                "Could not save received file '{}': {error}",
+                destination.display()
+            ));
+        }
+        published.push(destination);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_failure_does_not_leave_partial_success_or_replace_existing_files() {
+        let root =
+            std::env::temp_dir().join(format!("dropflow-publication-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let first = root.join("first.part");
+        let final_first = root.join("first.txt");
+        fs::write(&first, b"verified bytes").unwrap();
+        let existing = root.join("keep.txt");
+        fs::write(&existing, b"keep").unwrap();
+        assert!(publish_received_files(&[
+            (first, final_first.clone()),
+            (root.join("missing.part"), existing.clone())
+        ])
+        .is_err());
+        assert!(!final_first.exists());
+        assert_eq!(fs::read(existing).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn test_sanitize_filename_basic() {

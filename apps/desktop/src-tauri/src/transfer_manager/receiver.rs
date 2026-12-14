@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use log::{error, info, warn};
+use log::{error, info};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
@@ -18,9 +18,10 @@ use super::protocol::{
     TransferAckPayload, DEFAULT_CHUNK_SIZE,
 };
 use super::security::{
-    get_default_receive_dir, get_session_part_file_path, resolve_collision_path,
-    sanitize_relative_path, verify_safe_target_path,
+    get_default_receive_dir, get_session_part_file_path, publish_received_files,
+    resolve_collision_path, sanitize_relative_path, verify_safe_target_path,
 };
+use super::transport::{SocketCancellation, STREAM_IO_TIMEOUT};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -163,19 +164,24 @@ fn handle_incoming_connection(app: &AppHandle, stream: &mut TcpStream) -> Result
         .map(|s| s.sleep_manager.acquire());
 
     stream
-        .set_read_timeout(Some(Duration::from_secs(15)))
+        .set_read_timeout(Some(STREAM_IO_TIMEOUT))
         .map_err(|e| format!("Failed to set socket read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(STREAM_IO_TIMEOUT))
+        .map_err(|e| format!("Failed to set socket write timeout: {e}"))?;
 
     perform_incoming_handshake(stream)?;
     info!("[Receiver] HANDSHAKE_COMPLETE");
 
     // 1. Read TransferRequest metadata frame
     let metadata = read_transfer_request(stream)?;
-    info!("[Receiver] REQUEST_RECEIVED from '{}' ({} files, {} bytes)",
+    info!(
+        "[Receiver] REQUEST_RECEIVED from '{}' ({} files, {} bytes)",
         metadata.sender_name, metadata.total_files, metadata.total_size_bytes
     );
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    let _socket_cancellation = SocketCancellation::new(stream, cancel_flag.clone())?;
     if let Some(state) = app.try_state::<crate::transfer_manager::TransferState>() {
         if let Ok(mut cancellations) = state.active_cancellations.lock() {
             cancellations.insert(metadata.session_id.clone(), Arc::clone(&cancel_flag));
@@ -249,7 +255,8 @@ fn handle_incoming_connection(app: &AppHandle, stream: &mut TcpStream) -> Result
         let _ = app.emit("incoming-transfer-dismiss", &metadata.session_id);
 
         if !auth_response.accept {
-            info!("[Receiver] REJECTED transfer request for session {}",
+            info!(
+                "[Receiver] REJECTED transfer request for session {}",
                 metadata.session_id
             );
             write_response_frame(stream, FrameTag::TransferReject, "REJECTED")?;
@@ -363,7 +370,8 @@ fn handle_incoming_connection(app: &AppHandle, stream: &mut TcpStream) -> Result
                 let len = meta.len();
                 if len > 0 && len < file_header.size_bytes {
                     resume_offset = len;
-                    info!("[Receiver] RESUMING file '{}' from offset {}",
+                    info!(
+                        "[Receiver] RESUMING file '{}' from offset {}",
                         file_header.relative_path, resume_offset
                     );
                 }
@@ -565,6 +573,9 @@ fn handle_incoming_connection(app: &AppHandle, stream: &mut TcpStream) -> Result
             );
             return Err(err_msg);
         }
+        out_file
+            .sync_all()
+            .map_err(|e| format!("Could not finish saving received file: {e}"))?;
 
         received_files_meta.push(FileMetadata {
             file_index: file_header.file_index,
@@ -618,6 +629,13 @@ fn handle_incoming_connection(app: &AppHandle, stream: &mut TcpStream) -> Result
         return Err(err_msg);
     }
 
+    // Publish every verified file before the sender may report success.
+    if let Err(error) = publish_received_files(&final_dest_paths) {
+        cleanup_files(&created_part_files);
+        return Err(error);
+    }
+    info!("[Receiver] FILES_SAVED");
+
     // 5. Send TransferAck response
     if let Err(e) = write_response_frame(stream, FrameTag::TransferAck, "ACK") {
         cleanup_files(&created_part_files);
@@ -625,18 +643,6 @@ fn handle_incoming_connection(app: &AppHandle, stream: &mut TcpStream) -> Result
     }
     info!("[Receiver] ACK_SENT");
     info!("[Receiver] CONNECTION_CLOSED");
-
-    // The whole session (all files, checksums, byte counts, completion ack) has
-    // verified cleanly — only now promote every .dropflow-part file to its final
-    // destination so a failed session never leaves partial files in Downloads.
-    for (part_path, final_path) in &final_dest_paths {
-        if let Err(e) = fs::rename(part_path, final_path) {
-            warn!(
-                "[Receiver] Error renaming {:?} to {:?}: {e}",
-                part_path, final_path
-            );
-        }
-    }
 
     crate::state_manager::remove_incomplete_session(app, &metadata.session_id);
 

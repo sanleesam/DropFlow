@@ -420,9 +420,55 @@ pub fn read_transfer_ack<R: Read>(reader: &mut R) -> Result<TransferAckPayload, 
     })
 }
 
+/// Final completion is confirmed only by a complete ACK frame. Desktop uses
+/// the legacy text payload; Android uses the structured status payload.
+pub fn read_final_ack<R: Read>(reader: &mut R) -> Result<(), String> {
+    let (tag, len) = read_frame_header(reader)?;
+    if tag != FrameTag::TransferAck {
+        return Err(format!("Expected final TransferAck, received {tag:?}"));
+    }
+    let mut payload = vec![0; len as usize];
+    reader
+        .read_exact(&mut payload)
+        .map_err(|e| format!("Incomplete final acknowledgement: {e}"))?;
+    let confirmed = payload == b"ACK"
+        || serde_json::from_slice::<TransferAckPayload>(&payload)
+            .map(|ack| ack.status == "ACK")
+            .unwrap_or(false);
+    if !confirmed {
+        return Err("Receiver did not confirm that the transfer was saved".to_string());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_ack_requires_complete_desktop_or_android_confirmation() {
+        for payload in [
+            b"ACK".as_slice(),
+            br#"{"status":"ACK","resumeOffset":0}"#.as_slice(),
+        ] {
+            let mut frame = Vec::new();
+            write_frame_header(&mut frame, FrameTag::TransferAck, payload.len() as u32).unwrap();
+            frame.extend_from_slice(payload);
+            assert!(read_final_ack(&mut frame.as_slice()).is_ok());
+            frame.pop();
+            assert!(read_final_ack(&mut frame.as_slice()).is_err());
+        }
+        for payload in [b"".as_slice(), b"REJECTED".as_slice()] {
+            let mut frame = Vec::new();
+            write_response_frame(
+                &mut frame,
+                FrameTag::TransferAck,
+                std::str::from_utf8(payload).unwrap(),
+            )
+            .unwrap();
+            assert!(read_final_ack(&mut frame.as_slice()).is_err());
+        }
+    }
 
     #[test]
     fn test_protocol_request_roundtrip() {

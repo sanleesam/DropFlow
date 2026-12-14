@@ -180,6 +180,8 @@ export function applyProgressEvent(
   if (!sessionId) return store;
 
   const existing = store.activeTransfers[sessionId];
+  if (store.completedSessionIds.has(sessionId) ||
+      existing?.status === "Failed" || existing?.status === "Cancelled") return store;
   const pct = payload.percentage ?? 0;
   const roundedProgress = Math.min(100, Math.max(0, Math.round(pct)));
 
@@ -217,7 +219,7 @@ export function applyProgressEvent(
     totalFiles: fileCount,
     direction,
     progress: roundedProgress,
-    status: roundedProgress >= 100 ? "Completed" : direction === "receive" ? "Receiving..." : "Sending...",
+    status: roundedProgress >= 100 ? "Finishing..." : direction === "receive" ? "Receiving..." : "Sending...",
     speed: speedStr,
     timeRemaining: timeStr,
     bytesInfo: bytesStr,
@@ -380,7 +382,7 @@ export function applyFailureEvent(
   if (!sessionId) return store;
 
   const active = store.activeTransfers[sessionId];
-  if (!active) return store;
+  if (!active || active.status === "Cancelled" || store.completedSessionIds.has(sessionId)) return store;
 
   const isCancelled = error ? /cancell?ed/i.test(error) : false;
 
@@ -392,6 +394,15 @@ export function applyFailureEvent(
 
   return {
     ...store,
+    recentTransfers: isCancelled ? store.recentTransfers : [
+      {
+        id: sessionId, fileName: active.fileName, deviceName: active.deviceName,
+        size: active.bytesInfo || "Incomplete", timestamp: "Just now", timestampMs: Date.now(),
+        status: "failed" as const, direction: active.direction, totalFiles: active.totalFiles,
+        error: updatedActive.error,
+      },
+      ...store.recentTransfers.filter((item) => item.id !== sessionId),
+    ].slice(0, MAX_HISTORY_CAPACITY),
     activeTransfers: {
       ...store.activeTransfers,
       [sessionId]: updatedActive,

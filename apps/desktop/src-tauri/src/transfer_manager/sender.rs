@@ -12,11 +12,36 @@ use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use super::protocol::{
-    perform_outgoing_handshake, read_frame_header, read_transfer_ack, write_file_complete,
-    write_file_header, write_frame_header, write_transfer_request, FileCompletePayload,
-    FileHeaderPayload, FileMetadata, FrameTag, TransferMetadata, DEFAULT_CHUNK_SIZE,
+    perform_outgoing_handshake, read_final_ack, read_frame_header, read_transfer_ack,
+    write_file_complete, write_file_header, write_frame_header, write_transfer_request,
+    FileCompletePayload, FileHeaderPayload, FileMetadata, FrameTag, TransferMetadata,
+    DEFAULT_CHUNK_SIZE,
 };
 use super::receiver::{TransferCompletedPayload, TransferFailedPayload, TransferProgressPayload};
+use super::transport::{SocketCancellation, APPROVAL_TIMEOUT, STREAM_IO_TIMEOUT};
+
+fn ensure_source_unchanged(
+    file: &File,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+) -> Result<(), String> {
+    let current = file
+        .metadata()
+        .map_err(|e| format!("Could not check the selected file: {e}"))?;
+    if current.len() != size || (modified.is_some() && current.modified().ok() != modified) {
+        return Err("The selected file changed while sending. Save and close it, then select it again and retry.".to_string());
+    }
+    Ok(())
+}
+
+fn read_declared_chunk(
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+    remaining: u64,
+) -> std::io::Result<usize> {
+    let limit = remaining.min(buffer.len() as u64) as usize;
+    reader.read(&mut buffer[..limit])
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn send_files_over_tcp(
@@ -39,6 +64,7 @@ pub fn send_files_over_tcp(
 
     let session_id = session_id.unwrap_or_else(|| format!("tx-{}", Uuid::new_v4()));
     let mut files_metadata = Vec::new();
+    let mut source_versions = Vec::new();
     let mut total_size_bytes: u64 = 0;
 
     for (idx, path_str) in file_paths.iter().enumerate() {
@@ -57,6 +83,7 @@ pub fn send_files_over_tcp(
             .to_string();
 
         let file_size = metadata.len();
+        source_versions.push(metadata.modified().ok());
         total_size_bytes += file_size;
 
         files_metadata.push(FileMetadata {
@@ -91,10 +118,14 @@ pub fn send_files_over_tcp(
     .map_err(|e| format!("Failed to connect to peer at {target_socket_addr}: {e}"))?;
 
     info!("[Sender] CONNECTED to {target_socket_addr}");
+    let _socket_cancellation = SocketCancellation::new(&stream, cancel_flag.clone())?;
 
     stream
-        .set_read_timeout(Some(Duration::from_secs(15)))
+        .set_read_timeout(Some(STREAM_IO_TIMEOUT))
         .map_err(|e| format!("Failed to set stream timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(STREAM_IO_TIMEOUT))
+        .map_err(|e| format!("Failed to set stream write timeout: {e}"))?;
 
     perform_outgoing_handshake(&mut stream)?;
     info!("[Sender] HANDSHAKE_COMPLETE");
@@ -130,6 +161,9 @@ pub fn send_files_over_tcp(
     );
 
     // 2. Read acceptance frame header & payload
+    stream
+        .set_read_timeout(Some(APPROVAL_TIMEOUT))
+        .map_err(|e| format!("Failed to set approval timeout: {e}"))?;
     let (resp_tag, resp_len) = read_frame_header(&mut stream)
         .map_err(|e| format!("Failed to read peer acceptance response header: {e}"))?;
 
@@ -156,6 +190,9 @@ pub fn send_files_over_tcp(
             .map_err(|e| format!("Failed to read peer response payload: {e}"))?;
     }
     info!("[Sender] ACCEPT_RECEIVED");
+    stream
+        .set_read_timeout(Some(STREAM_IO_TIMEOUT))
+        .map_err(|e| format!("Failed to restore stream timeout: {e}"))?;
 
     let start_time = Instant::now();
     let mut total_sent_bytes: u64 = 0;
@@ -182,6 +219,7 @@ pub fn send_files_over_tcp(
             .map_err(|e| format!("Failed to open file for reading {path_str}: {e}"))?;
 
         let file_meta = &transfer_meta.files[idx];
+        ensure_source_unchanged(&file, file_meta.size_bytes, source_versions[idx])?;
 
         // 3a. Send FileHeader frame
         let file_header_payload = FileHeaderPayload {
@@ -192,9 +230,17 @@ pub fn send_files_over_tcp(
             resume_offset: 0,
         };
         write_file_header(&mut stream, &file_header_payload)?;
+        info!(
+            "[Sender] FILE_HEADER_SENT session={session_id} index={idx} bytes={}",
+            file_meta.size_bytes
+        );
 
         // Read TransferAck from receiver to negotiate resume_offset
         let ack = read_transfer_ack(&mut stream)?;
+        info!(
+            "[Sender] FILE_ACK_RECEIVED session={session_id} index={idx} offset={}",
+            ack.resume_offset
+        );
         if !ack.status.eq_ignore_ascii_case("ACCEPTED") {
             return Err(format!(
                 "Receiver rejected file '{}': {}",
@@ -205,7 +251,10 @@ pub fn send_files_over_tcp(
         let mut file_bytes_sent: u64 = 0;
         let mut hasher = Sha256::new();
         let mut file_buffer = vec![0u8; DEFAULT_CHUNK_SIZE];
-        if ack.resume_offset > 0 && ack.resume_offset < file_meta.size_bytes {
+        if ack.resume_offset > file_meta.size_bytes {
+            return Err("Receiver requested a resume offset beyond the file size".to_string());
+        }
+        if ack.resume_offset > 0 {
             file.seek(SeekFrom::Start(0))
                 .map_err(|e| format!("Failed to seek file for checksum: {e}"))?;
             let mut remaining = ack.resume_offset;
@@ -224,7 +273,8 @@ pub fn send_files_over_tcp(
                 .map_err(|e| format!("Failed to seek to resume offset: {e}"))?;
             file_bytes_sent = ack.resume_offset;
             total_sent_bytes += ack.resume_offset;
-            info!("[Sender] RESUMING file '{}' from offset {}",
+            info!(
+                "[Sender] RESUMING file '{}' from offset {}",
                 file_meta.relative_path, ack.resume_offset
             );
         }
@@ -243,12 +293,15 @@ pub fn send_files_over_tcp(
                 return Err(err_msg);
             }
 
-            let n = file
-                .read(&mut file_buffer)
+            let remaining = file_meta.size_bytes.saturating_sub(file_bytes_sent);
+            if remaining == 0 {
+                break;
+            }
+            let n = read_declared_chunk(&mut file, &mut file_buffer, remaining)
                 .map_err(|e| format!("Failed reading file chunk: {e}"))?;
 
             if n == 0 {
-                break;
+                return Err("The selected file changed or became unreadable during transfer. Select it again and retry.".to_string());
             }
 
             hasher.update(&file_buffer[..n]);
@@ -296,6 +349,7 @@ pub fn send_files_over_tcp(
             }
         }
 
+        ensure_source_unchanged(&file, file_meta.size_bytes, source_versions[idx])?;
         let file_checksum = format!("{:x}", hasher.finalize());
 
         // 3b. Send FileComplete frame
@@ -327,25 +381,8 @@ pub fn send_files_over_tcp(
     info!("[Sender] TRANSFER_COMPLETE_SENT");
 
     // 5. Wait for TransferAck frame from receiver
-    let (ack_tag, ack_len) = read_frame_header(&mut stream)
+    read_final_ack(&mut stream)
         .map_err(|e| format!("Failed waiting for TransferAck from receiver: {e}"))?;
-
-    if ack_tag != FrameTag::TransferAck {
-        let err_msg = format!("Expected TransferAck, received {:?}", ack_tag);
-        let _ = app.emit(
-            "transfer-failed",
-            TransferFailedPayload {
-                session_id: session_id.clone(),
-                error: err_msg.clone(),
-            },
-        );
-        return Err(err_msg);
-    }
-
-    if ack_len > 0 {
-        let mut ack_buf = vec![0u8; ack_len as usize];
-        let _ = stream.read_exact(&mut ack_buf);
-    }
     info!("[Sender] ACK_RECEIVED");
 
     // 6. Graceful shutdown
@@ -386,4 +423,40 @@ pub fn send_files_over_tcp(
 
     info!("[Sender] Successfully completed streaming {total_sent_bytes} bytes over TCP");
     Ok(session_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_growing_file_cannot_send_more_than_the_announced_size() {
+        let mut input = std::io::Cursor::new(b"original plus appended data");
+        let mut buffer = [0u8; 64];
+        assert_eq!(read_declared_chunk(&mut input, &mut buffer, 8).unwrap(), 8);
+        assert_eq!(&buffer[..8], b"original");
+        assert_eq!(input.position(), 8);
+    }
+
+    #[test]
+    fn changes_to_an_open_source_file_are_reported_before_completion() {
+        let path = std::env::temp_dir().join(format!("dropflow-source-{}", Uuid::new_v4()));
+        std::fs::write(&path, b"original").unwrap();
+        let file = File::open(&path).unwrap();
+        let version = file.metadata().unwrap();
+        assert!(ensure_source_unchanged(&file, version.len(), version.modified().ok()).is_ok());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b" changed")
+            .unwrap();
+        assert!(
+            ensure_source_unchanged(&file, version.len(), version.modified().ok())
+                .unwrap_err()
+                .contains("Save and close")
+        );
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
 }
